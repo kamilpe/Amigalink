@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 @main
 struct AmigaLinkApp: App {
@@ -21,7 +22,7 @@ struct AmigaLinkApp: App {
 struct ConnectView: View {
     @EnvironmentObject var model: LinkModel
     @AppStorage("serial.port") private var port = ""
-    @AppStorage("serial.baud") private var baud = 115200
+    @AppStorage("serial.baud") private var baud = 9600
     @AppStorage("serial.parity") private var parityRaw = 0
     @AppStorage("serial.stop") private var stopBits = 1
     @AppStorage("serial.flow") private var flow = false
@@ -43,6 +44,8 @@ struct ConnectView: View {
                     Button { reload() } label: { Image(systemName: "arrow.clockwise") }
                         .help("Rescan serial ports")
                 }
+                TextField("Device path", text: $port, prompt: Text("/dev/cu.usbserial-XXXX or /dev/ttys005 or /tmp/amiga"))
+                    .font(.system(.body, design: .monospaced))
                 Picker("Baud rate", selection: $baud) {
                     ForEach(Self.bauds, id: \.self) { Text("\($0)").tag($0) }
                 }

@@ -45,7 +45,18 @@ final class SerialPort {
 
     static func availablePorts() -> [String] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: "/dev")) ?? []
-        return names.filter { $0.hasPrefix("cu.") }.sorted().map { "/dev/" + $0 }
+        let cu = names.filter { $0.hasPrefix("cu.") }.sorted()
+        let tty = names.filter { $0.hasPrefix("tty.") }.sorted()
+        var result = (cu + tty).map { "/dev/" + $0 }
+        // Symlinks in /tmp pointing at a device (e.g. socat ... pty,link=/tmp/amiga)
+        let tmp = (try? FileManager.default.contentsOfDirectory(atPath: "/tmp")) ?? []
+        for n in tmp.sorted() {
+            let p = "/tmp/" + n
+            if let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: p), dest.hasPrefix("/dev/") {
+                result.append(p)
+            }
+        }
+        return result
     }
 
     init(settings s: SerialSettings) throws {

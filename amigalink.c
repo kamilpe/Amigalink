@@ -70,7 +70,7 @@ static void DefaultConfig(void)
     memset(&cfg, 0, sizeof cfg);
     cfg.magic = PREFS_MAGIC;
     strcpy(cfg.device, "serial.device");
-    cfg.baud = 6;                       /* 115200 */
+    cfg.baud = 2;                       /* 9600 */
     strcpy(cfg.folder, "RAM:");
 }
 
@@ -183,9 +183,13 @@ static void CloseSerial(void)
     if (wrPort) { DeleteMsgPort(wrPort); wrPort = NULL; }
 }
 
+static char serErr[64];
+
 static const char *OpenSerial(void)
 {
     ULONG flags;
+    LONG err = 0;
+    int attempt;
     rdPort = CreateMsgPort();
     wrPort = CreateMsgPort();
     if (!rdPort || !wrPort) return "Out of memory";
@@ -203,16 +207,26 @@ static const char *OpenSerial(void)
         return "Cannot open serial device (in use?)";
     serOpen = TRUE;
 
-    wrIO->IOSer.io_Device = rdIO->IOSer.io_Device;
-    wrIO->IOSer.io_Unit   = rdIO->IOSer.io_Unit;
-    wrIO->io_SerFlags     = (UBYTE)flags;
-    wrIO->io_Baud         = bauds[cfg.baud];
-    wrIO->io_RBufLen      = 8192;
-    wrIO->io_ReadLen      = 8;
-    wrIO->io_WriteLen     = 8;
-    wrIO->io_StopBits     = cfg.stop ? 2 : 1;
-    wrIO->IOSer.io_Command = SDCMD_SETPARAMS;
-    if (DoIO((struct IORequest *)wrIO)) return "Serial parameters rejected";
+    /* Start from the device's own defaults (filled in by OpenDevice) and only
+     * change what we need; a zeroed IOExtSer is rejected by some drivers. */
+    for (attempt = 0; attempt < 2; attempt++) {
+        struct MsgPort *rp = wrIO->IOSer.io_Message.mn_ReplyPort;
+        CopyMem(rdIO, wrIO, sizeof(struct IOExtSer));
+        wrIO->IOSer.io_Message.mn_ReplyPort = rp;
+        wrIO->io_SerFlags = (UBYTE)flags;
+        wrIO->io_Baud     = bauds[cfg.baud];
+        wrIO->io_ReadLen  = 8;
+        wrIO->io_WriteLen = 8;
+        wrIO->io_StopBits = cfg.stop ? 2 : 1;
+        if (attempt == 0) wrIO->io_RBufLen = 8192;   /* retry keeps driver default */
+        wrIO->IOSer.io_Command = SDCMD_SETPARAMS;
+        err = DoIO((struct IORequest *)wrIO);
+        if (!err) break;
+    }
+    if (err) {
+        sprintf(serErr, "Serial params rejected (error %ld)", (long)err);
+        return serErr;
+    }
     return NULL;
 }
 

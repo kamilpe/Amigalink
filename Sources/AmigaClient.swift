@@ -30,10 +30,12 @@ struct ByteReader {
 
 /// Blocking client. All requests are serialised by a lock, so it is safe to call from any thread.
 final class AmigaClient: @unchecked Sendable {
-    static let chunk = 2048
     private static let amigaEpoch: TimeInterval = 252_460_800   // 1978-01-01 in Unix time
 
     private let port: SerialPort
+    private let baud: Int
+    /// Payload bytes per frame: ~1 s of wire time at slow baud rates, 2048 max.
+    let chunk: Int
     private var seq: UInt8 = 0
     private let lock = NSRecursiveLock()
     private let flagLock = NSLock()
@@ -42,7 +44,11 @@ final class AmigaClient: @unchecked Sendable {
     var onActivity: ((String) -> Void)?
     private(set) var rootName = ""
 
-    init(settings: SerialSettings) throws { port = try SerialPort(settings: settings) }
+    init(settings: SerialSettings) throws {
+        port = try SerialPort(settings: settings)
+        baud = max(300, settings.baud)
+        chunk = max(256, min(2048, settings.baud / 20))
+    }
 
     func cancel() { flagLock.lock(); cancelFlag = true; flagLock.unlock() }
     func resetCancel() { flagLock.lock(); cancelFlag = false; flagLock.unlock() }
@@ -70,6 +76,9 @@ final class AmigaClient: @unchecked Sendable {
         frame += payload
         frame.put16(crc16(frame[2...]))
 
+        // allow for the time the frame itself (and the reply) spend on the wire
+        let wire = Double(frame.count + 64) * 10.0 / Double(baud)
+        let timeout = timeout + 2 * wire
         for _ in 0..<attempts {
             try checkCancel()
             port.flushInput()
@@ -132,11 +141,11 @@ final class AmigaClient: @unchecked Sendable {
         while true {
             try checkCancel()
             var p: [UInt8] = []
-            p.put32(offset); p.put16(UInt16(Self.chunk)); p.put16(UInt16(rp.count)); p += rp
+            p.put32(offset); p.put16(UInt16(chunk)); p.put16(UInt16(rp.count)); p += rp
             let data = try request(.read, p)
             if !data.isEmpty { try fh.write(contentsOf: Data(data)); offset += UInt32(data.count) }
             report("Downloading \(name) – \(offset / 1024) KB")
-            if data.count < Self.chunk { break }
+            if data.count < chunk { break }
         }
         _ = try? request(.close)
         if let date { try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path) }
@@ -151,7 +160,7 @@ final class AmigaClient: @unchecked Sendable {
         var first = true
         while true {
             try checkCancel()
-            let d = try fh.read(upToCount: Self.chunk) ?? Data()
+            let d = try fh.read(upToCount: chunk) ?? Data()
             if d.isEmpty && !first { break }
             var p: [UInt8] = []
             p.put32(offset); p.put16(UInt16(rp.count)); p += rp; p += d
@@ -159,7 +168,7 @@ final class AmigaClient: @unchecked Sendable {
             first = false
             offset += UInt32(d.count)
             report("Uploading \(name) – \(offset / 1024) KB")
-            if d.count < Self.chunk { break }
+            if d.count < chunk { break }
         }
         try request(.close)
         if let m = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date {
