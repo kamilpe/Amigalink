@@ -1,6 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import AppKit
+public import Combine
 
 struct LocalItem: Identifiable, Hashable {
     let url: URL
