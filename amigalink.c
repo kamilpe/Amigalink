@@ -8,6 +8,8 @@
  */
 
 #include <exec/types.h>
+#include <utility/tagitem.h>
+#include <graphics/displayinfo.h>
 #include <exec/memory.h>
 #include <exec/io.h>
 #include <devices/serial.h>
