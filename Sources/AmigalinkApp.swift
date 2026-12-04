@@ -33,12 +33,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct AmigaLinkApp: App {
+struct AmigalinkApp: App {
     @StateObject private var model = LinkModel()
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        WindowGroup("AmigaLink") {
+        WindowGroup("Amigalink") {
             Group {
                 if model.connected { BrowserView() } else { ConnectView() }
             }
@@ -48,6 +48,17 @@ struct AmigaLinkApp: App {
                                                   set: { if !$0 { model.errorMessage = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(model.errorMessage ?? "") }
+        }
+        .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About Amigalink") {
+                    guard let icon = NSApplication.shared.applicationIconImage else {
+                        NSApplication.shared.orderFrontStandardAboutPanel()
+                        return
+                    }
+                    NSApplication.shared.orderFrontStandardAboutPanel(options: [.applicationIcon: icon])
+                }
+            }
         }
     }
 }

@@ -167,7 +167,7 @@ final class AmigaClient: @unchecked Sendable {
 
     func hello() throws {
         let r = try request(.hello, [], timeout: 2, attempts: 2)
-        guard r.count >= 3, r[0] == 3 else { throw LinkError("Incompatible AmigaLink version – rebuild/update both sides") }
+        guard r.count >= 3, r[0] == 3 else { throw LinkError("Incompatible Amigalink version – rebuild/update both sides") }
         peerBuf = Int(r[1]) << 8 | Int(r[2])
         if frameCap > 0 { peerBuf = min(peerBuf, frameCap) }
         rootName = String(bytes: r.dropFirst(3), encoding: .isoLatin1) ?? ""

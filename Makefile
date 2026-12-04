@@ -3,8 +3,8 @@
 CC     = m68k-amigaos-gcc
 CFLAGS = -O2 -m68000 -msoft-float -mcrt=nix20 -Wall -Wno-pointer-sign -Wno-discarded-qualifiers
 
-AmigaLink: amigalink.c
+Amigalink: amigalink.c
 	$(CC) $(CFLAGS) -o $@ $< -s
 
 clean:
-	rm -f AmigaLink
+	rm -f Amigalink
