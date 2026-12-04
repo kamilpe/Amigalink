@@ -24,10 +24,21 @@ struct BrowserView: View {
                 amigaPane
             }
             Divider()
-            HStack {
-                if model.busy { ProgressView().controlSize(.small) }
-                Text(model.status).lineLimit(1).foregroundStyle(.secondary)
-                Spacer()
+            HStack(spacing: 10) {
+                if let p = model.progress {
+                    Text(verbatim: "(\(p.fileIndex)/\(p.fileCount)) \(p.name)   \(formatSize(p.fileDone)) / \(formatSize(p.fileSize))")
+                        .lineLimit(1).truncationMode(.middle)
+                        .font(.callout.monospacedDigit())
+                    Spacer(minLength: 8)
+                    ProgressView(value: p.fraction).frame(width: 170)
+                    Text(verbatim: "\(Int(p.fraction * 100)) %")
+                        .font(.callout.monospacedDigit())
+                        .frame(width: 44, alignment: .trailing)
+                } else {
+                    if model.busy { ProgressView().controlSize(.small) }
+                    Text(verbatim: model.status).lineLimit(1).foregroundStyle(.secondary)
+                    Spacer()
+                }
                 if model.busy { Button("Cancel") { model.cancel() } }
                 Button("Disconnect") { model.disconnect() }.disabled(model.busy)
             }

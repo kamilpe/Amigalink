@@ -10,6 +10,31 @@ struct RemoteItem: Identifiable, Hashable {
     var id: String { name }
 }
 
+struct TransferProgress: Equatable {
+    var fileIndex = 0
+    var fileCount = 0
+    var name = ""
+    var fileDone: Int64 = 0
+    var fileSize: Int64 = 0
+    var totalDone: Int64 = 0
+    var totalSize: Int64 = 0
+    /// Overall fraction 0...1 (by bytes; by file count when all files are empty)
+    var fraction: Double {
+        if totalSize > 0 { return min(1, Double(totalDone) / Double(totalSize)) }
+        return fileCount > 0 ? Double(fileIndex) / Double(fileCount) : 0
+    }
+}
+
+struct DownloadJob { let remote: String; let local: URL; let size: Int64; let date: Date }
+struct UploadJob { let url: URL; let remote: String; let size: Int64 }
+
+func formatSize(_ n: Int64) -> String {
+    if n < 1024 { return "\(n) B" }
+    let kb = Double(n) / 1024
+    if kb < 1024 { return String(format: "%.1f KB", kb) }
+    return String(format: "%.2f MB", kb / 1024)
+}
+
 struct ByteReader {
     let bytes: [UInt8]
     var pos = 0
@@ -34,6 +59,7 @@ final class AmigaClient: @unchecked Sendable {
 
     private let port: SerialPort
     private let baud: Int
+    private let frameCap: Int
     /// Payload bytes per frame: ~1 s of wire time at slow baud rates, 2048 max.
     let chunk: Int
     private var seq: UInt8 = 0
@@ -41,14 +67,20 @@ final class AmigaClient: @unchecked Sendable {
     private let flagLock = NSLock()
     private var cancelFlag = false
     private var lastReport = Date.distantPast
-    var onActivity: ((String) -> Void)?
+    private var prog = TransferProgress()
+    private let progLock = NSLock()
+    /// Called (from a background thread) with transfer progress; nil when a batch has finished.
+    var onProgress: ((TransferProgress?) -> Void)?
     private(set) var rootName = ""
     private(set) var peerBuf = 384      // largest frame the Amiga accepts
 
     init(settings: SerialSettings) throws {
         port = try SerialPort(settings: settings)
         baud = max(300, settings.baud)
-        chunk = max(256, min(2048, settings.baud / 20))
+        frameCap = settings.maxFrame
+        var c = max(256, min(2048, settings.baud / 20))
+        if settings.maxFrame > 0 { c = min(c, max(64, settings.maxFrame * 7 / 8 - 32)) }
+        chunk = c
     }
 
     func cancel() { flagLock.lock(); cancelFlag = true; flagLock.unlock() }
@@ -56,9 +88,26 @@ final class AmigaClient: @unchecked Sendable {
     private var isCancelled: Bool { flagLock.lock(); defer { flagLock.unlock() }; return cancelFlag }
     private func checkCancel() throws { if isCancelled { throw LinkError("Cancelled") } }
 
-    private func report(_ text: String, force: Bool = false) {
+    private func progress(_ change: (inout TransferProgress) -> Void, force: Bool = false) {
+        progLock.lock()
+        change(&prog)
+        let snapshot = prog
+        progLock.unlock()
         let now = Date()
-        if force || now.timeIntervalSince(lastReport) > 0.2 { lastReport = now; onActivity?(text) }
+        if force || now.timeIntervalSince(lastReport) > 0.1 {
+            lastReport = now
+            onProgress?(snapshot)
+        }
+    }
+
+    /// Stops any running operation, tells the Amiga to close its open file and releases the port.
+    func shutdown() {
+        cancel()
+        lock.lock()                       // waits until an in-flight request has bailed out
+        defer { lock.unlock() }
+        resetCancel()
+        _ = try? request(.close, [], timeout: 0.5, attempts: 1)
+        port.close()
     }
 
     // MARK: Transport
@@ -104,6 +153,7 @@ final class AmigaClient: @unchecked Sendable {
         let r = try request(.hello, [], timeout: 2, attempts: 2)
         guard r.count >= 3, r[0] == 3 else { throw LinkError("Incompatible AmigaLink version – rebuild/update both sides") }
         peerBuf = Int(r[1]) << 8 | Int(r[2])
+        if frameCap > 0 { peerBuf = min(peerBuf, frameCap) }
         rootName = String(bytes: r.dropFirst(3), encoding: .isoLatin1) ?? ""
     }
 
@@ -134,33 +184,41 @@ final class AmigaClient: @unchecked Sendable {
 
     func mkdir(_ path: String) throws { try request(.mkdir, enc(path)) }
 
-    func download(remote: String, to url: URL, date: Date?) throws {
-        FileManager.default.createFile(atPath: url.path, contents: nil)
-        let fh = try FileHandle(forWritingTo: url)
+    private func download(_ job: DownloadJob) throws {
+        FileManager.default.createFile(atPath: job.local.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: job.local)
         defer { try? fh.close() }
-        let name = (remote as NSString).lastPathComponent
-        let rp = enc(remote)
+        let name = (job.remote as NSString).lastPathComponent
+        let rp = enc(job.remote)
         var offset: UInt32 = 0
+        progress({ $0.fileIndex += 1; $0.name = name; $0.fileDone = 0; $0.fileSize = job.size }, force: true)
         while true {
             try checkCancel()
             var p: [UInt8] = []
             p.put32(offset); p.put16(UInt16(chunk)); p.put16(UInt16(rp.count)); p += rp
             let data = try request(.read, p)
-            if !data.isEmpty { try fh.write(contentsOf: Data(data)); offset += UInt32(data.count) }
-            report("Downloading \(name) – \(offset / 1024) KB")
+            if !data.isEmpty {
+                try fh.write(contentsOf: Data(data))
+                offset += UInt32(data.count)
+                let n = Int64(data.count)
+                progress { $0.fileDone += n; $0.totalDone += n }
+            }
             if data.count < chunk { break }
         }
         _ = try? request(.close)
-        if let date { try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path) }
+        try? FileManager.default.setAttributes([.modificationDate: job.date], ofItemAtPath: job.local.path)
+        progress({ _ in }, force: true)
     }
 
-    func upload(_ url: URL, to remote: String) throws {
+    private func upload(_ job: UploadJob) throws {
+        let url = job.url
         let fh = try FileHandle(forReadingFrom: url)
         defer { try? fh.close() }
         let name = url.lastPathComponent
-        let rp = enc(remote)
+        let rp = enc(job.remote)
         var offset: UInt32 = 0
         var first = true
+        progress({ $0.fileIndex += 1; $0.name = name; $0.fileDone = 0; $0.fileSize = job.size }, force: true)
         // whole frame = 8 (framing) + 6 (offset, path length) + path + data, escaped, and must fit peerBuf
         // assume ~14% escape overhead; the trim loop below handles worse cases
         let wchunk = max(32, min(chunk, (peerBuf - 20 - rp.count) * 7 / 8))
@@ -187,7 +245,8 @@ final class AmigaClient: @unchecked Sendable {
             try request(.write, p)
             first = false
             offset += UInt32(d.count)
-            report("Uploading \(name) – \(offset / 1024) KB")
+            let sent = Int64(d.count)
+            progress { $0.fileDone += sent; $0.totalDone += sent }
             if atEnd && !trimmed { break }
         }
         try request(.close)
@@ -196,6 +255,7 @@ final class AmigaClient: @unchecked Sendable {
             var p: [UInt8] = []; p.put32(secs); p += rp
             _ = try? request(.setDate, p)
         }
+        progress({ _ in }, force: true)
     }
 
     // MARK: Recursive helpers
@@ -206,30 +266,72 @@ final class AmigaClient: @unchecked Sendable {
         s.replacingOccurrences(of: ":", with: "_").replacingOccurrences(of: "/", with: "_")
     }
 
-    func downloadItem(remoteDir: String, item: RemoteItem, to localDir: URL) throws {
-        try checkCancel()
-        let rpath = Self.join(remoteDir, item.name)
-        let dest = localDir.appendingPathComponent(item.name)
-        if item.isDir {
-            try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
-            for child in try list(rpath) { try downloadItem(remoteDir: rpath, item: child, to: dest) }
-        } else {
-            try download(remote: rpath, to: dest, date: item.date)
+    // MARK: Batches (plan first so that totals are known, then transfer)
+
+    private func planDownload(remoteDir: String, items: [RemoteItem], to localDir: URL) throws
+        -> (dirs: [URL], files: [DownloadJob]) {
+        var dirs: [URL] = []
+        var files: [DownloadJob] = []
+        for item in items {
+            try checkCancel()
+            let rpath = Self.join(remoteDir, item.name)
+            let dest = localDir.appendingPathComponent(item.name)
+            if item.isDir {
+                dirs.append(dest)
+                let sub = try planDownload(remoteDir: rpath, items: try list(rpath), to: dest)
+                dirs += sub.dirs
+                files += sub.files
+            } else {
+                files.append(DownloadJob(remote: rpath, local: dest, size: Int64(item.size), date: item.date))
+            }
+        }
+        return (dirs, files)
+    }
+
+    func downloadAll(remoteDir: String, items: [RemoteItem], to localDir: URL) throws {
+        defer { onProgress?(nil) }
+        let plan = try planDownload(remoteDir: remoteDir, items: items, to: localDir)
+        for d in plan.dirs { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+        let total = plan.files.reduce(Int64(0)) { $0 + $1.size }
+        progress({ $0 = TransferProgress(fileCount: plan.files.count, totalSize: total) }, force: true)
+        for job in plan.files {
+            try checkCancel()
+            try download(job)
         }
     }
 
-    func uploadItem(url: URL, toRemoteDir dir: String) throws {
-        try checkCancel()
-        let rpath = Self.join(dir, amigaName(url.lastPathComponent))
-        var isDir: ObjCBool = false
-        FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-        if isDir.boolValue {
-            _ = try? mkdir(rpath)   // ignore "already exists"; children report real problems
-            let kids = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil,
-                                                                   options: [.skipsHiddenFiles])
-            for k in kids { try uploadItem(url: k, toRemoteDir: rpath) }
-        } else {
-            try upload(url, to: rpath)
+    private func planUpload(urls: [URL], toRemoteDir dir: String) throws -> (dirs: [String], files: [UploadJob]) {
+        var dirs: [String] = []
+        var files: [UploadJob] = []
+        for url in urls {
+            try checkCancel()
+            let rpath = Self.join(dir, amigaName(url.lastPathComponent))
+            var isDir: ObjCBool = false
+            FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+            if isDir.boolValue {
+                dirs.append(rpath)
+                let kids = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil,
+                                                                       options: [.skipsHiddenFiles])
+                let sub = try planUpload(urls: kids, toRemoteDir: rpath)
+                dirs += sub.dirs
+                files += sub.files
+            } else {
+                let size = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
+                files.append(UploadJob(url: url, remote: rpath, size: size))
+            }
+        }
+        return (dirs, files)
+    }
+
+    func uploadAll(urls: [URL], toRemoteDir dir: String) throws {
+        defer { onProgress?(nil) }
+        let plan = try planUpload(urls: urls, toRemoteDir: dir)
+        for d in plan.dirs { _ = try? mkdir(d) }       // "already exists" is fine; files report real problems
+        let total = plan.files.reduce(Int64(0)) { $0 + $1.size }
+        progress({ $0 = TransferProgress(fileCount: plan.files.count, totalSize: total) }, force: true)
+        for job in plan.files {
+            try checkCancel()
+            try upload(job)
         }
     }
 

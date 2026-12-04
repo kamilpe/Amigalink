@@ -19,6 +19,7 @@ struct SerialSettings {
     var parity: Parity
     var stopBits: Int
     var hardwareFlow: Bool
+    var maxFrame: Int = 0      // 0 = automatic (use what the Amiga advertises)
 }
 
 func crc16<S: Sequence>(_ data: S) -> UInt16 where S.Element == UInt8 {
@@ -83,7 +84,9 @@ final class SerialPort {
         tcflush(fd, TCIOFLUSH)
     }
 
-    deinit { if fd >= 0 { Darwin.close(fd) } }
+    func close() { if fd >= 0 { Darwin.close(fd); fd = -1 } }
+
+    deinit { close() }
 
     func flushInput() { tcflush(fd, TCIFLUSH); rx.removeAll() }
 

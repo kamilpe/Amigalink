@@ -22,6 +22,7 @@ final class LinkModel: ObservableObject {
     @Published var connected = false
     @Published var connecting = false
     @Published var busy = false
+    @Published var progress: TransferProgress?
     @Published var status = "Not connected"
     @Published var errorMessage: String?
     @Published var rootName = ""
@@ -65,7 +66,7 @@ final class LinkModel: ObservableObject {
                 self.connecting = false
                 switch r {
                 case .success(let c):
-                    c.onActivity = { [weak self] t in DispatchQueue.main.async { self?.status = t } }
+                    c.onProgress = { [weak self] p in Task { @MainActor in self?.applyProgress(p) } }
                     self.client = c
                     self.rootName = c.rootName
                     self.remotePath = ""
@@ -82,11 +83,25 @@ final class LinkModel: ObservableObject {
     }
 
     func disconnect() {
-        client?.cancel()
+        if let c = client { Task.detached { c.shutdown() } }
         client = nil
         connected = false
+        busy = false
+        progress = nil
         remoteItems = []
         status = "Not connected"
+    }
+
+    /// Called when the app quits: stop transfers, close the remote file and the serial port.
+    func shutdown() {
+        guard let c = client else { return }
+        client = nil
+        connected = false
+        c.shutdown()
+    }
+
+    private func applyProgress(_ p: TransferProgress?) {
+        if p == nil || busy { progress = p }
     }
 
     func cancel() { client?.cancel() }
@@ -167,6 +182,7 @@ final class LinkModel: ObservableObject {
             await MainActor.run {
                 guard let self else { return }
                 self.busy = false
+                self.progress = nil
                 switch r {
                 case .success: self.status = "Done"
                 case .failure(let e): self.status = "Failed"; self.report(e)
@@ -181,8 +197,8 @@ final class LinkModel: ObservableObject {
 
     func upload(urls: [URL]) {
         let dir = remotePath
-        perform("Uploading…", refreshRemoteAfter: true) { c in
-            for u in urls { try c.uploadItem(url: u, toRemoteDir: dir) }
+        perform("Preparing upload…", refreshRemoteAfter: true) { c in
+            try c.uploadAll(urls: urls, toRemoteDir: dir)
         }
     }
 
@@ -191,8 +207,8 @@ final class LinkModel: ObservableObject {
     func downloadSelected() {
         let items = remoteItems.filter { remoteSelection.contains($0.id) }
         let dir = remotePath, dest = localURL
-        perform("Downloading…", refreshLocalAfter: true) { c in
-            for i in items { try c.downloadItem(remoteDir: dir, item: i, to: dest) }
+        perform("Preparing download…", refreshLocalAfter: true) { c in
+            try c.downloadAll(remoteDir: dir, items: items, to: dest)
         }
     }
 
@@ -243,7 +259,7 @@ final class LinkModel: ObservableObject {
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             do {
                 try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-                try client.downloadItem(remoteDir: dir, item: item, to: tmp)
+                try client.downloadAll(remoteDir: dir, items: [item], to: tmp)
                 done(tmp.appendingPathComponent(item.name), false, nil)
             } catch { done(nil, false, error) }
             return nil
@@ -259,8 +275,8 @@ final class LinkModel: ObservableObject {
                     Task { @MainActor in
                         let item = RemoteItem(name: d.name, isDir: d.isDir, size: 0, date: Date())
                         let dest = self.localURL
-                        self.perform("Downloading…", refreshLocalAfter: true) { c in
-                            try c.downloadItem(remoteDir: d.dir, item: item, to: dest)
+                        self.perform("Preparing download…", refreshLocalAfter: true) { c in
+                            try c.downloadAll(remoteDir: d.dir, items: [item], to: dest)
                         }
                     }
                 }

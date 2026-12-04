@@ -685,7 +685,7 @@ static BOOL BuildGUI(void)
     vi = GetVisualInfo(scr, TAG_END);
     if (!vi) return FALSE;
 
-    x0 = scr->WBorLeft + 100;
+    x0 = scr->WBorLeft + 120;
     y  = scr->WBorTop + scr->Font->ta_YSize + 1 + 6;
 
     g = CreateContext(&glist);
@@ -708,7 +708,7 @@ static BOOL BuildGUI(void)
     ng.ng_TopEdge = y; ng.ng_GadgetText = (STRPTR)"Stop bits:"; ng.ng_GadgetID = ID_STOP; y += 18;
     gStopBits = g = CreateGadget(CYCLE_KIND, g, &ng, GTCY_Labels, (ULONG)stopLabels, GTCY_Active, cfg.stop, TAG_END);
 
-    ng.ng_TopEdge = y; ng.ng_GadgetText = (STRPTR)"Handshake:"; ng.ng_GadgetID = ID_FLOW; y += 18;
+    ng.ng_TopEdge = y; ng.ng_GadgetText = (STRPTR)"Flow control:"; ng.ng_GadgetID = ID_FLOW; y += 18;
     gFlow = g = CreateGadget(CYCLE_KIND, g, &ng, GTCY_Labels, (ULONG)flowLabels, GTCY_Active, cfg.flow, TAG_END);
 
     ng.ng_TopEdge = y; ng.ng_Width = GW - 28; ng.ng_GadgetText = (STRPTR)"Folder:"; ng.ng_GadgetID = ID_FOLDER;
@@ -738,7 +738,7 @@ static BOOL BuildGUI(void)
     win = OpenWindowTags(NULL,
         WA_Title, (ULONG)VERSION_STR,
         WA_Left, 40, WA_Top, 30,
-        WA_InnerWidth, 100 + GW + 10,
+        WA_InnerWidth, 120 + GW + 10,
         WA_InnerHeight, y + 4 - (scr->WBorTop + scr->Font->ta_YSize + 1),
         WA_PubScreen, (ULONG)scr,
         WA_Gadgets, (ULONG)glist,
