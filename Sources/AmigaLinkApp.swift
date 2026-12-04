@@ -6,6 +6,15 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: LinkModel?
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard
+            let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+            let icon = NSImage(contentsOf: iconURL)
+        else { return }
+
+        NSApplication.shared.applicationIconImage = icon
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
