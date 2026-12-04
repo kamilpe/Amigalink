@@ -13,6 +13,7 @@
 #include <exec/memory.h>
 #include <exec/io.h>
 #include <devices/serial.h>
+#include <devices/timer.h>
 #include <dos/dos.h>
 #include <dos/dosextens.h>
 #include <intuition/intuition.h>
@@ -33,7 +34,9 @@ struct Library       *GadToolsBase;
 struct Library       *AslBase;
 
 #define VERSION_STR  "AmigaLink 1.0"
-#define PROTO_VER    1
+#define PROTO_VER    3
+#define ESC          0x7D   /* wire escaping: control bytes are sent as ESC, byte^0x20 */
+#define NEEDESC(b)   ((b) < 0x20 || (b) == ESC || (b) == 0x7F)
 #define MAXPAY       4608
 #define MAXDATA      4096
 #define HDR          8
@@ -154,27 +157,37 @@ static void SetStatus(const char *s)
 /* ------------------------------------------------------------------ */
 static struct MsgPort *rdPort, *wrPort;
 static struct IOExtSer *rdIO, *wrIO;
-static BOOL serOpen, readPending;
-static UBYTE rdByte;
+static BOOL serOpen;
+static ULONG rbufActual;
+static ULONG rxFrameMax = 384;   /* largest request frame (wire bytes) advertised to the Mac */
+static struct MsgPort *tmPort;
+static struct timerequest *tmIO;
+static BOOL tmOpen, tmPending;
 
-static void StartRead(void)
+/* The serial buffer is polled from a timer instead of waiting on an async
+ * read: some drivers do not complete a pending read for bytes that are
+ * already buffered, which stranded the last bytes of a frame. */
+static void ArmTimer(void)
 {
-    rdIO->IOSer.io_Command = CMD_READ;
-    rdIO->IOSer.io_Data    = (APTR)&rdByte;
-    rdIO->IOSer.io_Length  = 1;
-    SendIO((struct IORequest *)rdIO);
-    readPending = TRUE;
+    tmIO->tr_node.io_Command = TR_ADDREQUEST;
+    tmIO->tr_time.tv_secs  = 0;
+    tmIO->tr_time.tv_micro = 20000;      /* 20 ms */
+    SendIO((struct IORequest *)tmIO);
+    tmPending = TRUE;
 }
 
 static void CloseCached(void);
 
 static void CloseSerial(void)
 {
-    if (readPending) {
-        AbortIO((struct IORequest *)rdIO);
-        WaitIO((struct IORequest *)rdIO);
-        readPending = FALSE;
+    if (tmPending) {
+        AbortIO((struct IORequest *)tmIO);
+        WaitIO((struct IORequest *)tmIO);
+        tmPending = FALSE;
     }
+    if (tmOpen) { CloseDevice((struct IORequest *)tmIO); tmOpen = FALSE; }
+    if (tmIO)   { DeleteIORequest((struct IORequest *)tmIO); tmIO = NULL; }
+    if (tmPort) { DeleteMsgPort(tmPort); tmPort = NULL; }
     CloseCached();
     if (serOpen) { CloseDevice((struct IORequest *)rdIO); serOpen = FALSE; }
     if (rdIO)   { DeleteIORequest((struct IORequest *)rdIO); rdIO = NULL; }
@@ -227,6 +240,17 @@ static const char *OpenSerial(void)
         sprintf(serErr, "Serial params rejected (error %ld)", (long)err);
         return serErr;
     }
+    rbufActual = wrIO->io_RBufLen;
+    /* advertise half of the receive buffer we really got, between 256 and 2048 bytes */
+    rxFrameMax = rbufActual / 2;
+    if (rxFrameMax > 2048) rxFrameMax = 2048;
+    if (rxFrameMax < 256)  rxFrameMax = 256;
+
+    tmPort = CreateMsgPort();
+    if (tmPort) tmIO = (struct timerequest *)CreateIORequest(tmPort, sizeof(struct timerequest));
+    if (!tmIO || OpenDevice((STRPTR)"timer.device", UNIT_VBLANK, (struct IORequest *)tmIO, 0))
+        return "Cannot open timer.device";
+    tmOpen = TRUE;
     return NULL;
 }
 
@@ -235,13 +259,14 @@ static const char *OpenSerial(void)
 /* ------------------------------------------------------------------ */
 static UBYTE rxBuf[MAXPAY];
 static UBYTE txBuf[HDR + MAXPAY + 2];
+static UBYTE wireBuf[2 + 2 * (HDR + MAXPAY + 2)];
 static ULONG txLen;
 static int   lastSeq = -1;
 
 static void Transmit(void)
 {
     wrIO->IOSer.io_Command = CMD_WRITE;
-    wrIO->IOSer.io_Data    = (APTR)txBuf;
+    wrIO->IOSer.io_Data    = (APTR)wireBuf;
     wrIO->IOSer.io_Length  = txLen;
     DoIO((struct IORequest *)wrIO);
 }
@@ -254,7 +279,16 @@ static void SendFrame(UBYTE seq, UBYTE cmd, ULONG plen)
     for (i = 2; i < HDR + plen; i++) crc = Crc(crc, txBuf[i]);
     txBuf[HDR + plen]     = (UBYTE)(crc >> 8);
     txBuf[HDR + plen + 1] = (UBYTE)crc;
-    txLen = HDR + plen + 2;
+    {   /* escape everything after the two sync bytes */
+        ULONG o = 0, total = HDR + plen + 2;
+        wireBuf[o++] = 0xAA; wireBuf[o++] = 0x55;
+        for (i = 2; i < total; i++) {
+            UBYTE b = txBuf[i];
+            if (NEEDESC(b)) { wireBuf[o++] = ESC; wireBuf[o++] = (UBYTE)(b ^ 0x20); }
+            else wireBuf[o++] = b;
+        }
+        txLen = o;
+    }
     Transmit();
 }
 
@@ -311,8 +345,10 @@ static LONG DoHello(UBYTE *out, ULONG *olen)
     ULONG n = strlen(rootPath);
     CloseCached();
     out[0] = PROTO_VER;
-    memcpy(out + 1, rootPath, n);
-    *olen = 1 + n;
+    out[1] = (UBYTE)(rxFrameMax >> 8);     /* max request frame size */
+    out[2] = (UBYTE)rxFrameMax;
+    memcpy(out + 3, rootPath, n);
+    *olen = 3 + n;
     return 0;
 }
 
@@ -448,7 +484,13 @@ static void ShowActivity(UBYTE cmd, LONG err)
         if (s == uiSecs) return;
         uiSecs = s;
     }
-    sprintf(actBuf, "%s %.40s%s", cmd <= PCMD_CLOSE ? cmdNames[cmd] : "?", lastRel, err ? " - ERROR" : "");
+    sprintf(actBuf, "%s %.24s%s", cmd <= PCMD_CLOSE ? cmdNames[cmd] : "?", lastRel, err ? " - ERROR" : "");
+    if (win) GT_SetGadgetAttrs(gAct, win, NULL, GTTX_Text, (ULONG)actBuf, TAG_END);
+}
+
+static void ShowRxError(const char *what, ULONG got, ULONG want)
+{
+    sprintf(actBuf, "%s (%lu/%lu)", what, (unsigned long)got, (unsigned long)want);
     if (win) GT_SetGadgetAttrs(gAct, win, NULL, GTTX_Text, (ULONG)actBuf, TAG_END);
 }
 
@@ -495,9 +537,14 @@ static UBYTE pSeq, pCmd;
 static ULONG pLen, pPos;
 static UWORD pCrc, pRxCrc;
 static ULONG lastSecs;
+static BOOL  pEsc;
 
 static void Feed(UBYTE b)
 {
+    if (pState < 2) pEsc = FALSE;
+    else if (pEsc) { b ^= 0x20; pEsc = FALSE; }
+    else if (b == ESC) { pEsc = TRUE; return; }
+
     switch (pState) {
     case 0: if (b == 0xAA) pState = 1; break;
     case 1: pState = (b == 0x55) ? 2 : (b == 0xAA ? 1 : 0); break;
@@ -518,6 +565,7 @@ static void Feed(UBYTE b)
     case 10:
         pRxCrc |= b; pState = 0;
         if (pRxCrc == pCrc) HandleFrame(pSeq, pCmd, rxBuf, pLen);
+        else ShowRxError("RX bad CRC", pLen, pLen);
         break;
     }
 }
@@ -525,12 +573,10 @@ static void Feed(UBYTE b)
 static void PumpSerial(void)
 {
     UBYTE tmp[256]; ULONG n, i, s, m;
-    while (GetMsg(rdPort)) {
-        readPending = FALSE;
+
+    while (GetMsg(tmPort)) {
+        tmPending = FALSE;
         CurrentTime(&s, &m);
-        if (pState != 0 && s - lastSecs > 1) pState = 0;   /* stalled partial frame */
-        lastSecs = s;
-        Feed(rdByte);
         for (;;) {
             wrIO->IOSer.io_Command = SDCMD_QUERY;
             DoIO((struct IORequest *)wrIO);
@@ -541,9 +587,14 @@ static void PumpSerial(void)
             wrIO->IOSer.io_Data    = (APTR)tmp;
             wrIO->IOSer.io_Length  = n;
             DoIO((struct IORequest *)wrIO);
+            lastSecs = s;
             for (i = 0; i < n; i++) Feed(tmp[i]);
         }
-        if (serOpen) StartRead();
+        if (pState != 0 && s - lastSecs > 1) {      /* partial frame, nothing more coming */
+            ShowRxError("RX stalled, dropped", pPos, pLen);
+            pState = 0;
+        }
+        if (serOpen) ArmTimer();
     }
 }
 
@@ -588,10 +639,10 @@ static void DoStart(void)
     strcpy(rootPath, cfg.folder);
     SavePrefs();
     pState = 0; lastSeq = -1;
-    StartRead();
+    ArmTimer();
     running = TRUE;
     SetGuiRunning(TRUE);
-    sprintf(msg, "Serving at %lu baud - waiting", (unsigned long)bauds[cfg.baud]);
+    sprintf(msg, "Serving %lu baud, max frame %lu", (unsigned long)bauds[cfg.baud], (unsigned long)rxFrameMax);
     SetStatus(msg);
 }
 
@@ -622,7 +673,7 @@ static void PickFolder(void)
     }
 }
 
-#define GW 270
+#define GW 340
 static BOOL BuildGUI(void)
 {
     struct NewGadget ng;
@@ -718,7 +769,7 @@ int main(void)
 
     while (!quit) {
         winSig = 1UL << win->UserPort->mp_SigBit;
-        serSig = (serOpen && rdPort) ? (1UL << rdPort->mp_SigBit) : 0;
+        serSig = (serOpen && tmPort) ? (1UL << tmPort->mp_SigBit) : 0;
         sigs = Wait(winSig | serSig | SIGBREAKF_CTRL_C);
 
         if (sigs & SIGBREAKF_CTRL_C) quit = TRUE;

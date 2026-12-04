@@ -143,19 +143,51 @@ final class SerialPort {
                 return nil
             }
             if start > 0 { rx.removeFirst(start) }
-            guard rx.count >= 8 else { return nil }
-            let len = Int(rx[4]) << 24 | Int(rx[5]) << 16 | Int(rx[6]) << 8 | Int(rx[7])
-            if len > 8192 { rx.removeFirst(2); continue }
-            let total = 8 + len + 2
-            guard rx.count >= total else { return nil }
-            let calc = crc16(rx[2..<(8 + len)])
-            let got = UInt16(rx[8 + len]) << 8 | UInt16(rx[9 + len])
+
+            // Decode (unescape) after the two sync bytes: seq, cmd, len(4), payload, crc(2)
+            var pos = 2
+            var decoded = [UInt8]()
+            var need = 6
+            var bad = false
+            while decoded.count < need {
+                guard pos < rx.count else { return nil }          // need more bytes
+                var b = rx[pos]; pos += 1
+                if b == 0x7D {
+                    guard pos < rx.count else { return nil }
+                    b = rx[pos] ^ 0x20; pos += 1
+                }
+                decoded.append(b)
+                if decoded.count == 6 {
+                    let len = Int(decoded[2]) << 24 | Int(decoded[3]) << 16 | Int(decoded[4]) << 8 | Int(decoded[5])
+                    if len > 8192 { bad = true; break }
+                    need = 6 + len + 2
+                }
+            }
+            if bad { rx.removeFirst(2); continue }
+            let len = need - 8
+            let calc = crc16(decoded[0..<(6 + len)])
+            let got = UInt16(decoded[6 + len]) << 8 | UInt16(decoded[7 + len])
             if calc == got {
-                let f = Frame(seq: rx[2], cmd: rx[3], payload: Array(rx[8..<(8 + len)]))
-                rx.removeFirst(total)
+                let f = Frame(seq: decoded[0], cmd: decoded[1], payload: Array(decoded[6..<(6 + len)]))
+                rx.removeFirst(pos)
                 return f
             }
             rx.removeFirst(2)
         }
     }
 }
+
+/// Wire format: AA 55, then seq/cmd/len/payload/crc with control bytes escaped as 7D, byte^20.
+/// Keeps CR/LF, XON/XOFF etc. out of the stream so no tty/pty/emulator layer can touch them.
+@inline(__always) func needsEscape(_ b: UInt8) -> Bool { b < 0x20 || b == 0x7D || b == 0x7F }
+
+func wireEncode(_ raw: [UInt8]) -> [UInt8] {
+    var out: [UInt8] = [0xAA, 0x55]
+    out.reserveCapacity(raw.count + raw.count / 4 + 8)
+    for b in raw {
+        if needsEscape(b) { out.append(0x7D); out.append(b ^ 0x20) } else { out.append(b) }
+    }
+    return out
+}
+
+func escapedSize(_ raw: [UInt8]) -> Int { raw.count + raw.reduce(0) { $0 + (needsEscape($1) ? 1 : 0) } }

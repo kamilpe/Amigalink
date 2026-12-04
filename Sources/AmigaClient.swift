@@ -43,6 +43,7 @@ final class AmigaClient: @unchecked Sendable {
     private var lastReport = Date.distantPast
     var onActivity: ((String) -> Void)?
     private(set) var rootName = ""
+    private(set) var peerBuf = 384      // largest frame the Amiga accepts
 
     init(settings: SerialSettings) throws {
         port = try SerialPort(settings: settings)
@@ -71,10 +72,11 @@ final class AmigaClient: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         seq = seq &+ 1
         if seq == 0 { seq = 1 }
-        var frame: [UInt8] = [0xAA, 0x55, seq, cmd.rawValue]
-        frame.put32(UInt32(payload.count))
-        frame += payload
-        frame.put16(crc16(frame[2...]))
+        var raw: [UInt8] = [seq, cmd.rawValue]
+        raw.put32(UInt32(payload.count))
+        raw += payload
+        raw.put16(crc16(raw))
+        let frame = wireEncode(raw)
 
         // allow for the time the frame itself (and the reply) spend on the wire
         let wire = Double(frame.count + 64) * 10.0 / Double(baud)
@@ -100,8 +102,9 @@ final class AmigaClient: @unchecked Sendable {
 
     func hello() throws {
         let r = try request(.hello, [], timeout: 2, attempts: 2)
-        guard let v = r.first, v == 1 else { throw LinkError("Incompatible AmigaLink version") }
-        rootName = String(bytes: r.dropFirst(), encoding: .isoLatin1) ?? ""
+        guard r.count >= 3, r[0] == 3 else { throw LinkError("Incompatible AmigaLink version – rebuild/update both sides") }
+        peerBuf = Int(r[1]) << 8 | Int(r[2])
+        rootName = String(bytes: r.dropFirst(3), encoding: .isoLatin1) ?? ""
     }
 
     func list(_ path: String) throws -> [RemoteItem] {
@@ -158,17 +161,34 @@ final class AmigaClient: @unchecked Sendable {
         let rp = enc(remote)
         var offset: UInt32 = 0
         var first = true
-        while true {
-            try checkCancel()
-            let d = try fh.read(upToCount: chunk) ?? Data()
-            if d.isEmpty && !first { break }
+        // whole frame = 8 (framing) + 6 (offset, path length) + path + data, escaped, and must fit peerBuf
+        // assume ~14% escape overhead; the trim loop below handles worse cases
+        let wchunk = max(32, min(chunk, (peerBuf - 20 - rp.count) * 7 / 8))
+        func payload(_ d: Data) -> [UInt8] {
             var p: [UInt8] = []
             p.put32(offset); p.put16(UInt16(rp.count)); p += rp; p += d
+            return p
+        }
+        while true {
+            try checkCancel()
+            var d = try fh.read(upToCount: wchunk) ?? Data()
+            let atEnd = d.count < wchunk
+            if d.isEmpty && !first { break }
+            let readCount = d.count
+            var p = payload(d)
+            // escaping can make the frame longer than the Amiga accepts: trim the data and re-read it next time
+            while escapedSize(p) + 20 > peerBuf && d.count > 16 {
+                let over = escapedSize(p) + 20 - peerBuf
+                d = Data(d.prefix(max(16, d.count - (over / 2 + 1))))
+                p = payload(d)
+            }
+            let trimmed = d.count < readCount
+            if trimmed { try fh.seek(toOffset: UInt64(offset) + UInt64(d.count)) }
             try request(.write, p)
             first = false
             offset += UInt32(d.count)
             report("Uploading \(name) – \(offset / 1024) KB")
-            if d.count < chunk { break }
+            if atEnd && !trimmed { break }
         }
         try request(.close)
         if let m = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date {
