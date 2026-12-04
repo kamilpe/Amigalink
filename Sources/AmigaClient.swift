@@ -18,6 +18,16 @@ struct TransferProgress: Equatable {
     var fileSize: Int64 = 0
     var totalDone: Int64 = 0
     var totalSize: Int64 = 0
+    var started = Date()          // set when the batch starts (a new TransferProgress is created then)
+
+    /// Estimated time left, from the average speed since the batch started. nil while it is too early to tell.
+    func remainingTime(now: Date = Date()) -> TimeInterval? {
+        let elapsed = now.timeIntervalSince(started)
+        guard totalSize > 0, totalDone > 0, elapsed >= 2 else { return nil }
+        let rate = Double(totalDone) / elapsed
+        return max(0, Double(totalSize - totalDone) / rate)
+    }
+
     /// Overall fraction 0...1 (by bytes; by file count when all files are empty)
     var fraction: Double {
         if totalSize > 0 { return min(1, Double(totalDone) / Double(totalSize)) }
@@ -27,6 +37,12 @@ struct TransferProgress: Equatable {
 
 struct DownloadJob { let remote: String; let local: URL; let size: Int64; let date: Date }
 struct UploadJob { let url: URL; let remote: String; let size: Int64 }
+
+func formatDuration(_ t: TimeInterval) -> String {
+    let s = Int(t.rounded(.up))
+    let h = s / 3600, m = (s % 3600) / 60, sec = s % 60
+    return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%d:%02d", m, sec)
+}
 
 func formatSize(_ n: Int64) -> String {
     if n < 1024 { return "\(n) B" }

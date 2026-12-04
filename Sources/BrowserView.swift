@@ -34,6 +34,10 @@ struct BrowserView: View {
                     Text(verbatim: "\(Int(p.fraction * 100)) %")
                         .font(.callout.monospacedDigit())
                         .frame(width: 44, alignment: .trailing)
+                    Text(verbatim: "ETA " + (p.remainingTime().map(formatDuration) ?? "…"))
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 92, alignment: .trailing)
                 } else {
                     if model.busy { ProgressView().controlSize(.small) }
                     Text(verbatim: model.status).lineLimit(1).foregroundStyle(.secondary)
